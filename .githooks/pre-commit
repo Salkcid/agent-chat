@@ -1,19 +1,13 @@
 #!/bin/sh
-# Lint the tree and mutation-test the staged Rust changes.
-# Bypass with `git commit --no-verify`; `nix flake check` runs the full suite.
+# Lint the tree. Bypass with `git commit --no-verify`.
+# Mutation testing is a separate, explicit step: `cargo mutants`, or
+# `nix flake check`, which runs the full suite.
 set -eu
 
-# Re-run inside the dev shell when its tools are missing or stale.
-if [ -z "${AGENT_CHAT_HOOK_SHELL:-}" ] && ! command -v cargo-mutants >/dev/null 2>&1; then
+# Re-run inside the dev shell when its tools are missing.
+if [ -z "${AGENT_CHAT_HOOK_SHELL:-}" ] && ! command -v cargo >/dev/null 2>&1; then
     AGENT_CHAT_HOOK_SHELL=1 exec nix develop --command "$0" "$@"
 fi
 
 cargo fmt --check
 cargo clippy --quiet --all-targets --all-features -- -D warnings
-
-diff=$(mktemp)
-trap 'rm -f "$diff"' EXIT
-git diff --cached --no-ext-diff -- '*.rs' > "$diff"
-if [ -s "$diff" ]; then
-    cargo mutants --in-diff "$diff" --jobs 4
-fi

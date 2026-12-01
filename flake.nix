@@ -38,7 +38,7 @@
       devShells = forSystems (pkgs: rust: {
         default = pkgs.mkShell {
           packages = [ rust pkgs.cargo-mutants ];
-          # Use the committed hooks; .githooks/pre-commit runs lint and mutants.
+          # Use the committed hooks; .githooks/pre-commit runs fmt and clippy.
           shellHook = ''
             git config core.hooksPath .githooks
           '';

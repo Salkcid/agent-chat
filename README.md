@@ -54,10 +54,11 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo mutants
 ```
 
-The dev shell pins the same toolchain and enables `.githooks/pre-commit` (fmt,
-clippy, `cargo mutants --in-diff`). Tests run the real binary against a
-temporary root; one needs `git`. Update dependencies with `nix flake update
-nixpkgs` and commit `flake.lock`.
+The dev shell pins the same toolchain and enables `.githooks/pre-commit` (fmt
+and clippy). Mutation testing is not part of the hook: run `cargo mutants`
+yourself, or `nix flake check`, which includes it. Tests run the real binary
+against a temporary root; one needs `git`. Update dependencies with
+`nix flake update nixpkgs` and commit `flake.lock`.
 
 ## License
 
