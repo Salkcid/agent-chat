@@ -49,7 +49,7 @@ enum Command {
         /// Post even though you have unread messages
         #[arg(long)]
         force: bool,
-        /// Print refused-post messages as JSON lines
+        /// Print the posted message, or a refused post's unread messages, as JSON lines
         #[arg(long)]
         json: bool,
         /// The message, or `-` to read it from stdin

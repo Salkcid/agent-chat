@@ -194,11 +194,10 @@ impl Store {
         self.root.join(".cursors").join(channel)
     }
 
-    /// The file a participant's `wait` holds locked; its folder is created.
-    pub(crate) fn wait_lock_path(&self, channel: &str, name: &str) -> Result<PathBuf> {
-        let dir = self.cursor_dir(channel);
-        fs::create_dir_all(&dir).map_err(|e| Error::io(dir.display(), e))?;
-        Ok(dir.join(format!("{name}.lock")))
+    /// The file a participant's `wait` holds locked. Its folder exists
+    /// while the participant's cursor does, which the channel lock keeps.
+    pub(crate) fn wait_lock_path(&self, _held: &Locked, channel: &str, name: &str) -> PathBuf {
+        self.cursor_dir(channel).join(format!("{name}.lock"))
     }
 
     /// The channel's log, or `None` if it does not exist.
@@ -287,8 +286,14 @@ impl Store {
         })
     }
 
-    /// Replaces the cursor atomically. Call it under the channel lock.
-    pub(crate) fn write_cursor(&self, channel: &str, name: &str, cursor: &Cursor) -> Result<()> {
+    /// Replaces the cursor atomically, under the channel lock.
+    pub(crate) fn write_cursor(
+        &self,
+        _held: &Locked,
+        channel: &str,
+        name: &str,
+        cursor: &Cursor,
+    ) -> Result<()> {
         let target = self.cursor_dir(channel).join(name);
         let temp = self.temp_cursor(channel, name, cursor)?;
         fs::rename(&temp, &target).map_err(|e| Error::io(target.display(), e))
@@ -300,7 +305,7 @@ impl Store {
     /// is left alone.
     pub(crate) fn mark_read(
         &self,
-        _held: &Locked,
+        held: &Locked,
         channel: &str,
         name: &str,
         header: &Header,
@@ -313,7 +318,7 @@ impl Store {
                 channel_id: cursor.channel_id,
                 seq,
             };
-            self.write_cursor(channel, name, &cursor)?;
+            self.write_cursor(held, channel, name, &cursor)?;
         }
         Ok(())
     }

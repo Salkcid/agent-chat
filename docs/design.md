@@ -104,10 +104,10 @@ Running the test suite now; results in ~5 min.
 
 ### How `wait` works
 
-2. Watch the root directory with inotify, *before* taking the wait lock and checking. The flags are `IN_MODIFY` (appends to any channel in it), `IN_DELETE`, `IN_MOVED_FROM` and `IN_MOVED_TO` (the channel's name deleted, renamed away or replaced by a rename), and `IN_DELETE_SELF`/`IN_MOVE_SELF` (the root itself going away). There is no watch on the channel file: unlinking or renaming a file that another process holds open reports nothing on the file itself.
-3. Take `<participant>.lock`. If it's already held, exit 6.
-4. *After* the watch exists, check under the channel lock for a relevant unread message. Checking first would miss a message that arrives in between.
-5. Repeat until something relevant arrives, mark it read under the lock, then print it. Also stop on deletion, a channel ID mismatch (the channel was recreated), or the timeout.
+1. Under the channel lock, check that the channel exists and the participant has joined it, then take `<participant>.lock` without blocking. If it's already held, exit 6. Holding the channel lock means a concurrent `delete` can't remove the cursors folder halfway or have the lock file recreate it afterwards.
+2. Still under the lock, watch the root directory with inotify, *before* checking for messages. The flags are `IN_MODIFY` (appends to any channel in it), `IN_DELETE`, `IN_MOVED_FROM` and `IN_MOVED_TO` (the channel's name deleted, renamed away or replaced by a rename), and `IN_DELETE_SELF`/`IN_MOVE_SELF` (the root itself going away). There is no watch on the channel file: unlinking or renaming a file that another process holds open reports nothing on the file itself.
+3. *After* the watch exists, check under the channel lock for a relevant unread message. Checking first would miss a message that arrives in between.
+4. Repeat until something relevant arrives, mark it read under the lock, then print it. Also stop on deletion, a channel ID mismatch (the channel was recreated), or the timeout.
 
 ## Agent protocol
 

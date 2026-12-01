@@ -1,6 +1,6 @@
 //! `wait`: block until a message for the participant arrives.
 
-use crate::store::Store;
+use crate::store::{Store, no_channel};
 use crate::{BUSY, DELETED, Error, Result, TIMED_OUT, render};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{FlockOperation, flock, inotify};
@@ -16,29 +16,23 @@ pub(crate) fn wait(
     json: bool,
 ) -> Result<u8> {
     let deadline = timeout.map(|secs| Instant::now() + Duration::from_secs(secs));
-    let header = store.load_existing(channel)?.header;
-    store.joined(channel, name, &header)?;
-
-    // Watch before checking, so a message posted in between still wakes us.
-    // Only the channels folder is watched: it reports appends to any channel
-    // in it, and the channel's name being deleted, renamed away or replaced
-    // by a rename, even while another process holds the old file open. The
-    // folder's own deletion or move ends the wait too.
     let watch_error = |e: Errno| Error::io("cannot watch the channel", e);
     let events = inotify::init(inotify::CreateFlags::CLOEXEC.union(inotify::CreateFlags::NONBLOCK))
         .map_err(watch_error)?;
-    let flags = inotify::WatchFlags::MODIFY
-        .union(inotify::WatchFlags::DELETE)
-        .union(inotify::WatchFlags::MOVED_FROM)
-        .union(inotify::WatchFlags::MOVED_TO)
-        .union(inotify::WatchFlags::DELETE_SELF)
-        .union(inotify::WatchFlags::MOVE_SELF);
-    inotify::add_watch(&events, store.root(), flags).map_err(watch_error)?;
+
+    // Set up under the channel lock, so a concurrent `delete` cannot remove
+    // the cursors folder halfway, nor have it recreated afterwards.
+    let locked = store
+        .lock(channel, false)?
+        .ok_or_else(|| no_channel(channel))?;
+    let header = locked.log()?.ok_or_else(|| no_channel(channel))?.header;
+    store.joined(channel, name, &header)?;
 
     // One wait per participant. The kernel drops the lock when the holder
     // dies, so a crashed wait never blocks the next one, across PID
-    // namespaces too.
-    let lock_path = store.wait_lock_path(channel, name)?;
+    // namespaces too. The attempt never blocks, so taking it under the
+    // channel lock cannot deadlock.
+    let lock_path = store.wait_lock_path(&locked, channel, name);
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -55,6 +49,24 @@ pub(crate) fn wait(
         }
         Err(e) => return Err(Error::io(lock_path.display(), e)),
     }
+
+    // Watch before checking, so a message posted in between still wakes us.
+    // Only the channels folder is watched: it reports appends to any channel
+    // in it, and the channel's name being deleted, renamed away or replaced
+    // by a rename, even while another process holds the old file open. The
+    // folder's own deletion or move ends the wait too.
+    let flags = inotify::WatchFlags::MODIFY
+        .union(inotify::WatchFlags::DELETE)
+        .union(inotify::WatchFlags::MOVED_FROM)
+        .union(inotify::WatchFlags::MOVED_TO)
+        .union(inotify::WatchFlags::DELETE_SELF)
+        .union(inotify::WatchFlags::MOVE_SELF);
+    match inotify::add_watch(&events, store.root(), flags) {
+        Ok(_) => {}
+        Err(Errno::NOENT) => return Ok(deleted(channel)),
+        Err(e) => return Err(watch_error(e)),
+    }
+    drop(locked);
 
     loop {
         // Checked under the channel lock, so marking read cannot race a

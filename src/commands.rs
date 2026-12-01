@@ -42,7 +42,7 @@ pub(crate) fn join(store: &Store, channel: &str, name: &str, resume: bool) -> Re
                 channel_id: header.id.clone(),
                 seq: 0,
             };
-            store.write_cursor(channel, name, &fresh)?;
+            store.write_cursor(&locked, channel, name, &fresh)?;
             false
         }
     };
@@ -114,8 +114,9 @@ pub(crate) fn post(store: &Store, request: &Post<'_>) -> Result<u8> {
 
     let unread = log.unread(cursor.seq, name);
     if !unread.is_empty() && !force {
-        print!("{}", render::messages(&unread, json));
         store.mark_read(&locked, channel, name, &log.header, log.last_seq())?;
+        drop(locked);
+        print!("{}", render::messages(&unread, json));
         eprintln!(
             "agent-chat: not posted: {} unread message{} (printed above, now marked read); \
              take them into account and post again, or add --force",
