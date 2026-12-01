@@ -38,6 +38,8 @@ impl Chat {
             .env("AGENT_CHAT_DIR", &self.dir)
             .env("HOME", &self.dir)
             .env("TZ", "UTC")
+            // Keep git from finding a repository above the test folder.
+            .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
             .current_dir(&self.dir)
             .stdin(Stdio::null());
         command
@@ -422,6 +424,9 @@ fn corrupt_lines_are_reported() {
         .unwrap();
     chat.run(&["log", "c"])
         .fails(1, "corrupt message on line 2");
+    fs::write(chat.channel("c"), b"{\"type\":\"\xff\"}\n").unwrap();
+    chat.run(&["log", "c"])
+        .fails(1, "channel is not valid UTF-8");
     fs::write(chat.channel("c"), "garbage\n").unwrap();
     chat.run(&["log", "c"])
         .fails(1, "corrupt channel header on line 1");
@@ -435,7 +440,7 @@ fn wait_returns_at_once_when_a_message_is_waiting() {
     let run = chat.run(&["wait", "c", "--as", "b", "--timeout", "5"]);
     assert!(run.ok().stdout().contains("already here"));
     chat.run(&["wait", "c", "--as", "b", "--timeout", "0"])
-        .fails(4, "no new messages for b in c within 0s");
+        .fails(4, "no unread messages for b in c within 0s");
 }
 
 #[test]
@@ -699,7 +704,10 @@ fn unreadable_files_are_errors_not_absences() {
     chat.run(&["log", "d"]).fails(1, "cannot read channel d");
     chat.run(&["post", "d", "--as", "a", "x"])
         .fails(1, "cannot open channel d");
-    chat.run(&["delete", "d"]).fails(1, "cannot delete d");
+    chat.run(&["delete", "d"]).fails(1, "cannot open channel d");
+    fs::create_dir_all(chat.dir.join(".cursors")).unwrap();
+    fs::write(chat.dir.join(".cursors/e"), "").unwrap();
+    chat.run(&["delete", "e"]).fails(1, "cannot delete e");
     fs::create_dir(chat.dir.join(".cursors/c/b")).unwrap();
     chat.run(&["read", "c", "--as", "b"])
         .fails(1, ".cursors/c/b");
@@ -824,4 +832,99 @@ fn wait_sleeps_between_events() {
     chat.post("c", "a", "for everyone");
     finish(waiting, Duration::from_secs(8)).ok();
     assert!(ticks < 20, "wait spun for {ticks} ticks");
+}
+
+#[test]
+fn a_line_torn_inside_a_utf8_sequence_is_ignored_then_repaired() {
+    let chat = Chat::new();
+    chat.join("c", &["a", "b"]);
+    chat.post("c", "a", "whole →");
+    let arrow = "→".as_bytes();
+    let mut torn = br#"{"seq":2,"from":"a","to":[],"ts":"x","body":""#.to_vec();
+    torn.extend_from_slice(&arrow[..2]);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(chat.channel("c"))
+        .unwrap()
+        .write_all(&torn)
+        .unwrap();
+    assert!(chat.run(&["log", "c"]).ok().stdout().contains("whole →"));
+    chat.post("c", "b", "next");
+    let messages = chat.messages("c");
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["body"], "next");
+}
+
+#[test]
+fn post_prints_the_message_as_json_when_asked() {
+    let chat = Chat::new();
+    chat.join("c", &["a", "b"]);
+    let run = chat.run(&["post", "c", "--as", "a", "--json", "hi"]);
+    let line: serde_json::Value = serde_json::from_str(run.ok().stdout().trim()).unwrap();
+    assert_eq!(line["seq"], 1);
+    assert_eq!(line["body"], "hi");
+    let forced = chat.run(&["post", "c", "--as", "b", "--json", "--force", "x"]);
+    let line: serde_json::Value = serde_json::from_str(forced.ok().stdout().trim()).unwrap();
+    assert_eq!(line["seq"], 2);
+    assert!(
+        forced
+            .stderr()
+            .contains("1 unread message from a left unread")
+    );
+}
+
+#[test]
+fn wait_ends_when_a_held_open_channel_is_replaced_from_outside() {
+    let chat = Chat::new();
+    let other = Chat::new();
+    chat.join("c", &["a", "b"]);
+    other.join("c", &["a"]);
+    let _held = File::open(chat.channel("c")).unwrap();
+    let waiting = chat.spawn(&["wait", "c", "--as", "b", "--timeout", "5"]);
+    settle();
+    fs::rename(other.channel("c"), chat.channel("c")).unwrap();
+    finish(waiting, Duration::from_secs(8)).fails(5, "was deleted");
+}
+
+#[test]
+fn wait_ends_when_the_channels_folder_moves_or_goes() {
+    let chat = Chat::new();
+    chat.join("c", &["a", "b"]);
+    let waiting = chat.spawn(&["wait", "c", "--as", "b", "--timeout", "5"]);
+    settle();
+    let moved = chat.dir.with_extension("moved");
+    fs::rename(&chat.dir, &moved).unwrap();
+    let run = finish(waiting, Duration::from_secs(8));
+    fs::rename(&moved, &chat.dir).unwrap();
+    run.fails(5, "was deleted");
+
+    let waiting = chat.spawn(&["wait", "c", "--as", "b", "--timeout", "5"]);
+    settle();
+    fs::remove_dir_all(&chat.dir).unwrap();
+    finish(waiting, Duration::from_secs(8)).fails(5, "was deleted");
+}
+
+#[test]
+fn origin_is_the_git_worktree_root() {
+    let chat = Chat::new();
+    let repo = chat.dir.join("repo");
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let run = chat
+        .command(&["join", "c", "--as", "a"])
+        .current_dir(repo.join("sub"))
+        .output()
+        .unwrap();
+    Run(run).ok();
+    let header = fs::read_to_string(chat.channel("c")).unwrap();
+    let header: serde_json::Value = serde_json::from_str(header.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        header["origin"],
+        fs::canonicalize(&repo).unwrap().display().to_string()
+    );
 }

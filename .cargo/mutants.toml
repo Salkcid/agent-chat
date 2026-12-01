@@ -1,10 +1,6 @@
 exclude_re = [
     # Rewriting a cursor with the position it already holds changes nothing.
-    "replace > with >= in Store::advance",
-    # The temporary cursor was just written in the same directory, so the hard
-    # link cannot fail for any reason but an existing name that a test could
-    # provoke.
-    "replace match guard e.kind\\(\\) == ErrorKind::AlreadyExists with true in Store::claim",
+    "replace > with >= in Store::mark_read",
 ]
 
 # Tests bound their own waits; a slow failure is a catch, not a hang.

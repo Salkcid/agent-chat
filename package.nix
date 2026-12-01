@@ -1,5 +1,5 @@
 # The agent-chat CLI.
-{ lib, rustPlatform }:
+{ lib, rustPlatform, git }:
 
 rustPlatform.buildRustPackage {
   pname = "agent-chat";
@@ -11,6 +11,9 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./tests ];
   };
   cargoLock.lockFile = ./Cargo.lock;
+
+  # A test checks that a channel's origin is its git worktree root.
+  nativeCheckInputs = [ git ];
 
   meta = {
     description = "Append-only chat channels between agent sessions in any harness";

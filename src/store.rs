@@ -69,12 +69,12 @@ pub(crate) struct Log {
 impl Log {
     /// Parses complete lines only: a trailing line without a newline is still
     /// being written, or was torn by a crash, and is ignored. `None` if the
-    /// log has no complete header line yet.
-    pub(crate) fn parse(text: &str) -> Result<Option<Self>> {
-        let complete = text
-            .rfind('\n')
-            .and_then(|end| text.get(..=end))
-            .unwrap_or("");
+    /// log has no complete header line yet. The cut happens on bytes, before
+    /// decoding, since a torn line may end inside a UTF-8 sequence; a newline
+    /// byte never occurs inside one.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Option<Self>> {
+        let complete = std::str::from_utf8(complete_lines(bytes))
+            .map_err(|e| Error::io("channel is not valid UTF-8", e))?;
         let mut lines = complete.lines();
         let Some(first) = lines.next() else {
             return Ok(None);
@@ -116,16 +116,26 @@ pub(crate) struct Cursor {
     pub(crate) seq: u64,
 }
 
-/// A channel log held under its exclusive lock until dropped.
+/// The bytes up to and including the last newline.
+fn complete_lines(bytes: &[u8]) -> &[u8] {
+    let end = bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |end| end + 1);
+    bytes.get(..end).unwrap_or_default()
+}
+
+/// A channel log held under its exclusive lock until dropped. Every write to
+/// the channel and to its cursors happens under this lock.
 #[derive(Debug)]
 pub(crate) struct Locked {
     file: File,
-    text: String,
+    bytes: Vec<u8>,
 }
 
 impl Locked {
     pub(crate) fn log(&self) -> Result<Option<Log>> {
-        Log::parse(&self.text)
+        Log::parse(&self.bytes)
     }
 
     /// Appends one JSON line and syncs it to disk.
@@ -137,7 +147,7 @@ impl Locked {
             .write_all(line.as_bytes())
             .and_then(|()| self.file.sync_data())
             .map_err(|e| Error::io("cannot write to channel", e))?;
-        self.text.push_str(&line);
+        self.bytes.extend_from_slice(line.as_bytes());
         Ok(())
     }
 
@@ -145,11 +155,11 @@ impl Locked {
     /// writer, so the next append starts on a line of its own.
     fn repair(&mut self) -> io::Result<()> {
         self.file.seek(SeekFrom::Start(0))?;
-        self.file.read_to_string(&mut self.text)?;
-        if !self.text.ends_with('\n') {
-            let keep = self.text.rfind('\n').map_or(0, |end| end + 1);
+        self.file.read_to_end(&mut self.bytes)?;
+        let keep = complete_lines(&self.bytes).len();
+        if keep < self.bytes.len() {
             self.file.set_len(keep as u64)?;
-            self.text.truncate(keep);
+            self.bytes.truncate(keep);
         }
         Ok(())
     }
@@ -184,14 +194,17 @@ impl Store {
         self.root.join(".cursors").join(channel)
     }
 
-    pub(crate) fn lock_path(&self, channel: &str, name: &str) -> PathBuf {
-        self.cursor_dir(channel).join(format!("{name}.lock"))
+    /// The file a participant's `wait` holds locked; its folder is created.
+    pub(crate) fn wait_lock_path(&self, channel: &str, name: &str) -> Result<PathBuf> {
+        let dir = self.cursor_dir(channel);
+        fs::create_dir_all(&dir).map_err(|e| Error::io(dir.display(), e))?;
+        Ok(dir.join(format!("{name}.lock")))
     }
 
     /// The channel's log, or `None` if it does not exist.
     pub(crate) fn load(&self, channel: &str) -> Result<Option<Log>> {
-        match fs::read_to_string(self.channel_path(channel)) {
-            Ok(text) => Log::parse(&text),
+        match fs::read(self.channel_path(channel)) {
+            Ok(bytes) => Log::parse(&bytes),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(Error::io(format!("cannot read channel {channel}"), e)),
         }
@@ -229,7 +242,7 @@ impl Store {
             }
             let mut locked = Locked {
                 file,
-                text: String::new(),
+                bytes: Vec::new(),
             };
             locked.repair().map_err(fail)?;
             return Ok(Some(locked));
@@ -274,44 +287,35 @@ impl Store {
         })
     }
 
-    /// Replaces the cursor atomically.
+    /// Replaces the cursor atomically. Call it under the channel lock.
     pub(crate) fn write_cursor(&self, channel: &str, name: &str, cursor: &Cursor) -> Result<()> {
         let target = self.cursor_dir(channel).join(name);
         let temp = self.temp_cursor(channel, name, cursor)?;
         fs::rename(&temp, &target).map_err(|e| Error::io(target.display(), e))
     }
 
-    /// Moves the cursor forward to `seq`; never backwards.
-    pub(crate) fn advance(
+    /// Marks messages up to `seq` read for `name`. The stored cursor is
+    /// reread under the lock, so a concurrent `read` or `wait` cannot be
+    /// moved backwards, and a cursor of another incarnation of the channel
+    /// is left alone.
+    pub(crate) fn mark_read(
         &self,
+        _held: &Locked,
         channel: &str,
         name: &str,
-        cursor: &Cursor,
+        header: &Header,
         seq: u64,
     ) -> Result<()> {
-        if seq > cursor.seq {
+        if let Some(cursor) = self.cursor(channel, name, header)?
+            && seq > cursor.seq
+        {
             let cursor = Cursor {
-                channel_id: cursor.channel_id.clone(),
+                channel_id: cursor.channel_id,
                 seq,
             };
             self.write_cursor(channel, name, &cursor)?;
         }
         Ok(())
-    }
-
-    /// Creates the cursor only if none exists; `false` if one already does.
-    pub(crate) fn claim(&self, channel: &str, name: &str, cursor: &Cursor) -> Result<bool> {
-        let target = self.cursor_dir(channel).join(name);
-        let temp = self.temp_cursor(channel, name, cursor)?;
-        // A hard link fails if the target exists, so of two sessions racing
-        // for a name exactly one wins, and the winner's cursor is never empty.
-        let linked = fs::hard_link(&temp, &target);
-        let _ = fs::remove_file(&temp);
-        match linked {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-            Err(e) => Err(Error::io(target.display(), e)),
-        }
     }
 
     fn temp_cursor(&self, channel: &str, name: &str, cursor: &Cursor) -> Result<PathBuf> {
@@ -370,8 +374,10 @@ impl Store {
         Ok(names)
     }
 
-    /// Removes the channel and its cursors; `false` if there was nothing to remove.
+    /// Removes the channel and its cursors; `false` if there was nothing to
+    /// remove. Holds the channel lock, so no join, post or read is halfway.
     pub(crate) fn delete(&self, channel: &str) -> Result<bool> {
+        let _held = self.lock(channel, false)?;
         let removed_log = remove(fs::remove_file(self.channel_path(channel)), channel)?;
         let removed_cursors = remove(fs::remove_dir_all(self.cursor_dir(channel)), channel)?;
         Ok(removed_log || removed_cursors)

@@ -48,7 +48,7 @@ Each participant's cursor file holds `{"channel_id":"9f2c…","seq":7}`, meaning
 
 - **Existence:** the cursor file existing *is* membership in the channel. There is no separate roster.
 - **Stale cursors:** a cursor whose `channel_id` doesn't match the header is stale, and its participant counts as not joined.
-- **Own messages:** a participant's own posts advance its own cursor. Its own messages are never unread.
+- **Own messages:** never count as unread for the participant who posted them. Posting leaves the cursor where it is.
 
 ## Concurrency
 
@@ -57,9 +57,10 @@ Each participant's cursor file holds `{"channel_id":"9f2c…","seq":7}`, meaning
   2. reads the last `seq`;
   3. appends one line with a single `write`;
   4. calls `fsync`.
-- **Readers** take no lock. They ignore a trailing line with no newline, because it is still being written.
+- **Readers** that only display (`log`, `list`) take no lock. They ignore a trailing line with no newline, because it is still being written. The cut is made on bytes before decoding, since a torn line can end inside a UTF-8 sequence.
+- **Every cursor write happens under the channel lock**: `join`, `read`, every check `wait` makes, a refused `post`, and `delete`. Under the lock the stored cursor is reread. A cursor only moves forward, and only if it belongs to this incarnation of the channel. So a background `wait` can't move a cursor back that a foreground `read` just advanced.
 - **Cursor updates** go to a temporary file in the same directory, which is then renamed over the cursor. A crash never leaves a half-written cursor.
-- **Claiming a name** writes the cursor to a temporary file and hard-links it into place. The link fails if the name exists, so of two sessions racing for a name exactly one wins, and the winner's cursor is never seen half-written.
+- **Claiming a name** happens while `join` holds the channel lock, so of two sessions racing for a name exactly one wins. The creator of a channel can't lose its name to a second joiner.
 - **Waiting** takes a non-blocking `flock` on `<participant>.lock`. If the lock is already held, another `wait` for that participant is running. The kernel releases the lock when the process dies, which is reliable across PID namespaces such as pi's bwrap sandbox. PID files are not.
 
 ## Commands
@@ -69,7 +70,7 @@ Names and channel slugs match `[a-z0-9-]{1,40}`. Every command that acts as a pa
 | Command | Behaviour |
 |---|---|
 | `join <ch> --as <name> [--resume]` | Creates the channel if it doesn't exist; the header records its origin and creator. Claims the name and starts the cursor at 0, so the whole history is unread. Fails if the name is taken, unless `--resume` is given; a restarted session uses `--resume` to take its own name back. Prints `created` or `joined (N messages, participants: …)`. |
-| `post <ch> --as <name> [--to a,b] [--force] <body \| ->` | `-` reads the body from stdin. Fails if the channel doesn't exist, the name hasn't joined, a recipient hasn't joined, or the body is too large. **Refuses while the poster has unread messages**: it prints them, marks them read, posts nothing, and exits with status 3. `--force` posts anyway. On success, prints the new `seq`. |
+| `post <ch> --as <name> [--to a,b] [--force] [--json] <body \| ->` | `-` reads the body from stdin. Fails if the channel doesn't exist, the name hasn't joined, a recipient hasn't joined, or the body is too large. **Refuses while the poster has unread messages**: it prints them, marks them read, posts nothing, and exits with status 3. `--force` posts anyway. On success, prints the new `seq`, or with `--json`, the posted message. |
 | `read <ch> --as <name>` | Prints unread messages, including ones addressed to other participants, and advances the cursor. |
 | `wait <ch> --as <name> [--timeout <s>]` | Blocks until there is an unread message from someone else that is addressed to this participant or to everyone. It then behaves like `read`: it prints *all* unread messages and advances the cursor. If such a message is already there, it returns immediately. There is no timeout by default. |
 | `log <ch> [--json]` | Prints the full history. Touches no cursors. |
@@ -103,10 +104,10 @@ Running the test suite now; results in ~5 min.
 
 ### How `wait` works
 
-1. Take `<participant>.lock`. If that fails, exit 6.
-2. Set up inotify watches: `IN_MODIFY` on the channel file, and `IN_DELETE`/`IN_MOVED_FROM` on the root directory, because an `unlink` while a file is open does not report the file as deleted.
-3. *After* the watches exist, check the log for a relevant unread message. Checking first would miss a message that arrives in between.
-4. Repeat until something relevant arrives, then print it. Also stop on deletion, a channel ID mismatch (the channel was recreated), or the timeout.
+2. Watch the root directory with inotify, *before* taking the wait lock and checking. The flags are `IN_MODIFY` (appends to any channel in it), `IN_DELETE`, `IN_MOVED_FROM` and `IN_MOVED_TO` (the channel's name deleted, renamed away or replaced by a rename), and `IN_DELETE_SELF`/`IN_MOVE_SELF` (the root itself going away). There is no watch on the channel file: unlinking or renaming a file that another process holds open reports nothing on the file itself.
+3. Take `<participant>.lock`. If it's already held, exit 6.
+4. *After* the watch exists, check under the channel lock for a relevant unread message. Checking first would miss a message that arrives in between.
+5. Repeat until something relevant arrives, mark it read under the lock, then print it. Also stop on deletion, a channel ID mismatch (the channel was recreated), or the timeout.
 
 ## Agent protocol
 
@@ -140,8 +141,8 @@ In a harness without skills, the person says "run `agent-chat help`".
 
 ## Implementation
 
-- **Code:** Rust, Linux only, using `clap`, `serde`/`serde_json`, `rustix` (`flock`, `O_EXCL`), `inotify` and `rand`.
-- **Packaging:** a Nix flake in this repo. `packages.default` is built with `buildRustPackage`; `checks` runs `cargo test`.
+- **Code:** Rust, Linux only, using `clap`, `serde`/`serde_json`, `rustix` (`flock`, inotify, `poll`) and `jiff` (local time). Random IDs come from `/dev/urandom`.
+- **Packaging:** a Nix flake in this repo. `packages.default` (`package.nix`) is built with `buildRustPackage` and runs the tests. `checks` adds formatting, clippy and `cargo mutants`.
 
 ### Tests
 

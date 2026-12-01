@@ -9,59 +9,45 @@ use std::path::PathBuf;
 use std::process::Command;
 
 pub(crate) fn join(store: &Store, channel: &str, name: &str, resume: bool) -> Result<u8> {
-    let (header, count, created) = {
-        let mut locked = store
-            .lock(channel, true)?
-            .ok_or_else(|| no_channel(channel))?;
-        if let Some(log) = locked.log()? {
-            (log.header, log.messages.len(), false)
-        } else {
-            let header = Header {
-                kind: "channel".to_owned(),
-                id: random_hex(16)?,
-                origin: origin(),
-                created_by: name.to_owned(),
-                ts: render::now(),
-            };
-            locked.append(&header)?;
-            (header, 0, true)
-        }
+    // Held throughout, so the creator of a channel cannot lose its name to
+    // another joiner, and two joiners never both take one name.
+    let mut locked = store
+        .lock(channel, true)?
+        .ok_or_else(|| no_channel(channel))?;
+    let (header, count, created) = if let Some(log) = locked.log()? {
+        (log.header, log.messages.len(), false)
+    } else {
+        let header = Header {
+            kind: "channel".to_owned(),
+            id: random_hex(16)?,
+            origin: origin(),
+            created_by: name.to_owned(),
+            ts: render::now(),
+        };
+        locked.append(&header)?;
+        (header, 0, true)
     };
 
-    let fresh = Cursor {
-        channel_id: header.id.clone(),
-        seq: 0,
-    };
-    let taken = || {
-        Error::new(format!(
-            "the name {name} is taken in {channel}; pick another, \
-             or add --resume if you are that participant coming back"
-        ))
-    };
-    // Claim first: of two sessions racing for a name, exactly one wins.
-    let resumed = if store.claim(channel, name, &fresh)? {
-        false
-    } else {
-        match store.stored_cursor(channel, name)? {
-            Some(cursor) if cursor.channel_id == header.id => {
-                if !resume {
-                    return Err(taken());
-                }
-                true
-            }
-            // Left over from a deleted incarnation of the channel.
-            Some(_) => {
-                store.write_cursor(channel, name, &fresh)?;
-                false
-            }
-            // Claimed a moment ago, gone now: the channel was deleted.
-            None => {
-                return Err(Error::new(format!(
-                    "{channel} was deleted while joining; try again"
-                )));
-            }
+    let resumed = match store.cursor(channel, name, &header)? {
+        Some(_) if resume => true,
+        Some(_) => {
+            return Err(Error::new(format!(
+                "the name {name} is taken in {channel}; pick another, \
+                 or add --resume if you are that participant coming back"
+            )));
+        }
+        // No cursor, or one left from a deleted incarnation of the channel.
+        None => {
+            let fresh = Cursor {
+                channel_id: header.id.clone(),
+                seq: 0,
+            };
+            store.write_cursor(channel, name, &fresh)?;
+            false
         }
     };
+    let participants = store.participants(channel, &header)?.join(", ");
+    drop(locked);
 
     let mut out = String::new();
     if created {
@@ -72,7 +58,6 @@ pub(crate) fn join(store: &Store, channel: &str, name: &str, resume: bool) -> Re
         );
     }
     let verb = if resumed { "resumed" } else { "joined" };
-    let participants = store.participants(channel, &header)?.join(", ");
     let _ = writeln!(
         out,
         "{verb} {channel} as {name}: {count} message{}; participants: {participants}",
@@ -130,7 +115,7 @@ pub(crate) fn post(store: &Store, request: &Post<'_>) -> Result<u8> {
     let unread = log.unread(cursor.seq, name);
     if !unread.is_empty() && !force {
         print!("{}", render::messages(&unread, json));
-        store.advance(channel, name, &cursor, log.last_seq())?;
+        store.mark_read(&locked, channel, name, &log.header, log.last_seq())?;
         eprintln!(
             "agent-chat: not posted: {} unread message{} (printed above, now marked read); \
              take them into account and post again, or add --force",
@@ -148,16 +133,26 @@ pub(crate) fn post(store: &Store, request: &Post<'_>) -> Result<u8> {
         body,
     };
     locked.append(&message)?;
-    if unread.is_empty() {
-        println!("posted #{}", message.seq);
+    drop(locked);
+    let left = if unread.is_empty() {
+        String::new()
     } else {
-        println!(
-            "posted #{}; {} unread message{} from {} left unread",
-            message.seq,
+        format!(
+            "{} unread message{} from {} left unread",
             unread.len(),
             if unread.len() == 1 { "" } else { "s" },
             senders(&unread)
-        );
+        )
+    };
+    if json {
+        print!("{}", render::messages(&[&message], true));
+        if !left.is_empty() {
+            eprintln!("agent-chat: {left}");
+        }
+    } else if left.is_empty() {
+        println!("posted #{}", message.seq);
+    } else {
+        println!("posted #{}; {left}", message.seq);
     }
     Ok(0)
 }
@@ -195,9 +190,14 @@ fn senders(messages: &[&Message]) -> String {
 }
 
 pub(crate) fn read(store: &Store, channel: &str, name: &str, json: bool) -> Result<u8> {
-    let log = store.load_existing(channel)?;
+    let locked = store
+        .lock(channel, false)?
+        .ok_or_else(|| no_channel(channel))?;
+    let log = locked.log()?.ok_or_else(|| no_channel(channel))?;
     let cursor = store.joined(channel, name, &log.header)?;
     let unread = log.unread(cursor.seq, name);
+    store.mark_read(&locked, channel, name, &log.header, log.last_seq())?;
+    drop(locked);
     if unread.is_empty() {
         if !json {
             println!("no unread messages");
@@ -205,7 +205,6 @@ pub(crate) fn read(store: &Store, channel: &str, name: &str, json: bool) -> Resu
     } else {
         print!("{}", render::messages(&unread, json));
     }
-    store.advance(channel, name, &cursor, log.last_seq())?;
     Ok(0)
 }
 

@@ -50,11 +50,22 @@
       # Dependencies are vendored from Cargo.lock so cargo runs offline.
       checks = forSystems (pkgs: rust:
         let
+          # Only what cargo reads, so editing docs reuses the checks' results.
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./src
+              ./tests
+              ./.cargo
+            ];
+          };
           vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
           check = name: extraInputs: script: pkgs.runCommand "agent-chat-${name}" {
             nativeBuildInputs = [ rust ] ++ extraInputs;
           } ''
-            cp -r ${./.} src && chmod -R u+w src && cd src
+            cp -r ${src} src && chmod -R u+w src && cd src
             export CARGO_HOME=$TMPDIR/cargo
             mkdir -p $CARGO_HOME
             cat > $CARGO_HOME/config.toml <<CONFIG
@@ -74,7 +85,7 @@
             cargo fmt --check
             cargo clippy --offline --all-targets --all-features -- -D warnings
           '';
-          mutants = check "mutants" [ pkgs.cargo-mutants ] ''
+          mutants = check "mutants" [ pkgs.cargo-mutants pkgs.git ] ''
             cargo mutants --no-shuffle --jobs 4
           '';
         });

@@ -19,10 +19,26 @@ pub(crate) fn wait(
     let header = store.load_existing(channel)?.header;
     store.joined(channel, name, &header)?;
 
+    // Watch before checking, so a message posted in between still wakes us.
+    // Only the channels folder is watched: it reports appends to any channel
+    // in it, and the channel's name being deleted, renamed away or replaced
+    // by a rename, even while another process holds the old file open. The
+    // folder's own deletion or move ends the wait too.
+    let watch_error = |e: Errno| Error::io("cannot watch the channel", e);
+    let events = inotify::init(inotify::CreateFlags::CLOEXEC.union(inotify::CreateFlags::NONBLOCK))
+        .map_err(watch_error)?;
+    let flags = inotify::WatchFlags::MODIFY
+        .union(inotify::WatchFlags::DELETE)
+        .union(inotify::WatchFlags::MOVED_FROM)
+        .union(inotify::WatchFlags::MOVED_TO)
+        .union(inotify::WatchFlags::DELETE_SELF)
+        .union(inotify::WatchFlags::MOVE_SELF);
+    inotify::add_watch(&events, store.root(), flags).map_err(watch_error)?;
+
     // One wait per participant. The kernel drops the lock when the holder
     // dies, so a crashed wait never blocks the next one, across PID
     // namespaces too.
-    let lock_path = store.lock_path(channel, name);
+    let lock_path = store.wait_lock_path(channel, name)?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -40,51 +56,36 @@ pub(crate) fn wait(
         Err(e) => return Err(Error::io(lock_path.display(), e)),
     }
 
-    // Watch before checking, so a message posted in between still wakes us.
-    // The root watch catches the channel's name going away: unlinking or
-    // renaming a file that another process holds open reports nothing on the
-    // file's own watch. A replacement can only appear after that.
-    let watch_error = |e: Errno| Error::io("cannot watch the channel", e);
-    let events = inotify::init(inotify::CreateFlags::CLOEXEC.union(inotify::CreateFlags::NONBLOCK))
-        .map_err(watch_error)?;
-    inotify::add_watch(
-        &events,
-        store.channel_path(channel),
-        inotify::WatchFlags::MODIFY,
-    )
-    .map_err(watch_error)?;
-    inotify::add_watch(
-        &events,
-        store.root(),
-        inotify::WatchFlags::DELETE.union(inotify::WatchFlags::MOVED_FROM),
-    )
-    .map_err(watch_error)?;
-
     loop {
-        let log = match store.load(channel)? {
-            Some(log) if log.header.id == header.id => log,
-            _ => {
-                eprintln!("agent-chat: channel {channel} was deleted");
-                return Ok(DELETED);
-            }
+        // Checked under the channel lock, so marking read cannot race a
+        // concurrent `read`, `post` or `delete`.
+        let locked = store.lock(channel, false)?;
+        let log = match &locked {
+            Some(locked) => locked.log()?,
+            None => None,
+        };
+        let (Some(locked), Some(log)) = (locked, log.filter(|log| log.header.id == header.id))
+        else {
+            return Ok(deleted(channel));
         };
         let Some(cursor) = store.cursor(channel, name, &header)? else {
-            eprintln!("agent-chat: channel {channel} was deleted");
-            return Ok(DELETED);
+            return Ok(deleted(channel));
         };
         let unread = log.unread(cursor.seq, name);
         if unread.iter().any(|m| m.is_for(name)) {
+            store.mark_read(&locked, channel, name, &header, log.last_seq())?;
+            drop(locked);
             print!("{}", render::messages(&unread, json));
-            store.advance(channel, name, &cursor, log.last_seq())?;
             return Ok(0);
         }
+        drop(locked);
 
         let remaining = match deadline {
             Some(deadline) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     eprintln!(
-                        "agent-chat: no new messages for {name} in {channel} within {}s",
+                        "agent-chat: no unread messages for {name} in {channel} within {}s",
                         timeout.unwrap_or_default()
                     );
                     return Ok(TIMED_OUT);
@@ -106,6 +107,11 @@ pub(crate) fn wait(
         }
         drain(&events)?;
     }
+}
+
+fn deleted(channel: &str) -> u8 {
+    eprintln!("agent-chat: channel {channel} was deleted");
+    DELETED
 }
 
 /// Discards queued events; the loop rereads the channel whatever they were.
