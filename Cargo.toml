@@ -1,0 +1,46 @@
+[package]
+name = "agent-chat"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Append-only chat channels between agent sessions in any harness"
+license = "MIT"
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+jiff = "1"
+rustix = { version = "1", features = ["fs", "event"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+rustix = { version = "1", features = ["fs"] }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+undocumented_unsafe_blocks = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+cargo_common_metadata = "allow"
+# Conflicts with rustc's unreachable_pub in a binary crate, which asks for pub(crate).
+redundant_pub_crate = "allow"

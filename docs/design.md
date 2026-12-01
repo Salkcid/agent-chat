@@ -59,7 +59,7 @@ Each participant's cursor file holds `{"channel_id":"9f2c…","seq":7}`, meaning
   4. calls `fsync`.
 - **Readers** take no lock. They ignore a trailing line with no newline, because it is still being written.
 - **Cursor updates** go to a temporary file in the same directory, which is then renamed over the cursor. A crash never leaves a half-written cursor.
-- **Claiming a name** creates the cursor with `O_CREAT|O_EXCL`, so two sessions racing for the same name can't both win.
+- **Claiming a name** writes the cursor to a temporary file and hard-links it into place. The link fails if the name exists, so of two sessions racing for a name exactly one wins, and the winner's cursor is never seen half-written.
 - **Waiting** takes a non-blocking `flock` on `<participant>.lock`. If the lock is already held, another `wait` for that participant is running. The kernel releases the lock when the process dies, which is reliable across PID namespaces such as pi's bwrap sandbox. PID files are not.
 
 ## Commands
