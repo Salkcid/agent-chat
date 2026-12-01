@@ -1,21 +1,36 @@
 //! Every command except `wait`.
 
-use crate::render::{self, home_short};
+use crate::render::{self, escape_line, home_short};
 use crate::store::{Cursor, Header, MAX_BODY, Message, Store, no_channel, random_hex};
 use crate::{Error, Result, UNREAD};
 use std::fmt::Write as _;
-use std::io::Read;
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
 
-pub(crate) fn join(store: &Store, channel: &str, name: &str, resume: bool) -> Result<u8> {
+pub(crate) fn join(
+    store: &Store,
+    channel: &str,
+    name: &str,
+    resume: bool,
+    no_create: bool,
+) -> Result<u8> {
+    let missing_err = || {
+        if no_create {
+            Error::new(format!(
+                "no channel {channel}; check the name, or join without --no-create to create it"
+            ))
+        } else {
+            no_channel(channel)
+        }
+    };
     // Held throughout, so the creator of a channel cannot lose its name to
     // another joiner, and two joiners never both take one name.
-    let mut locked = store
-        .lock(channel, true)?
-        .ok_or_else(|| no_channel(channel))?;
+    let mut locked = store.lock(channel, !no_create)?.ok_or_else(missing_err)?;
     let (header, count, created) = if let Some(log) = locked.log()? {
         (log.header, log.messages.len(), false)
+    } else if no_create {
+        return Err(missing_err());
     } else {
         let header = Header {
             kind: "channel".to_owned(),
@@ -54,14 +69,15 @@ pub(crate) fn join(store: &Store, channel: &str, name: &str, resume: bool) -> Re
         let _ = writeln!(
             out,
             "created channel {channel} (origin {})",
-            home_short(&header.origin)
+            escape_line(&home_short(&header.origin))
         );
     }
     let verb = if resumed { "resumed" } else { "joined" };
     let _ = writeln!(
         out,
-        "{verb} {channel} as {name}: {count} message{}; participants: {participants}",
-        if count == 1 { "" } else { "s" }
+        "{verb} {channel} as {name}: {count} message{}; participants: {}",
+        if count == 1 { "" } else { "s" },
+        escape_line(&participants)
     );
     print!("{out}");
     Ok(0)
@@ -113,7 +129,8 @@ pub(crate) fn post(store: &Store, request: &Post<'_>) -> Result<u8> {
     }
 
     let unread = log.unread(cursor.seq, name);
-    if !unread.is_empty() && !force {
+    let has_relevant = unread.iter().any(|m| m.is_for(name));
+    if has_relevant && !force {
         store.mark_read(&locked, channel, name, &log.header, log.last_seq())?;
         drop(locked);
         print!("{}", render::messages(&unread, json));
@@ -132,6 +149,7 @@ pub(crate) fn post(store: &Store, request: &Post<'_>) -> Result<u8> {
         to,
         ts: render::now(),
         body,
+        event: None,
     };
     locked.append(&message)?;
     drop(locked);
@@ -139,10 +157,11 @@ pub(crate) fn post(store: &Store, request: &Post<'_>) -> Result<u8> {
         String::new()
     } else {
         format!(
-            "{} unread message{} from {} left unread",
+            "{} unread message{} from {}{} left unread",
             unread.len(),
             if unread.len() == 1 { "" } else { "s" },
-            senders(&unread)
+            senders(&unread),
+            if has_relevant { "" } else { " (to others)" }
         )
     };
     if json {
@@ -184,7 +203,7 @@ fn message_body(arg: &str) -> Result<String> {
 }
 
 fn senders(messages: &[&Message]) -> String {
-    let mut names: Vec<_> = messages.iter().map(|m| m.from.as_str()).collect();
+    let mut names: Vec<_> = messages.iter().map(|m| escape_line(&m.from)).collect();
     names.sort_unstable();
     names.dedup();
     names.join(", ")
@@ -218,9 +237,9 @@ pub(crate) fn log(store: &Store, channel: &str, json: bool) -> Result<u8> {
     let header = &log.header;
     let mut out = format!(
         "channel {channel} · origin {} · created by {} · {}\n",
-        home_short(&header.origin),
-        header.created_by,
-        render::local_time(&header.ts)
+        escape_line(&home_short(&header.origin)),
+        escape_line(&header.created_by),
+        escape_line(&render::local_time(&header.ts))
     );
     if !log.messages.is_empty() {
         out.push('\n');
@@ -233,6 +252,33 @@ pub(crate) fn log(store: &Store, channel: &str, json: bool) -> Result<u8> {
     Ok(0)
 }
 
+pub(crate) fn leave(store: &Store, channel: &str, name: &str, json: bool) -> Result<u8> {
+    let mut locked = store
+        .lock(channel, false)?
+        .ok_or_else(|| no_channel(channel))?;
+    let log = locked.log()?.ok_or_else(|| no_channel(channel))?;
+    store.joined(channel, name, &log.header)?;
+
+    let message = Message {
+        seq: log.last_seq() + 1,
+        from: name.to_owned(),
+        to: Vec::new(),
+        ts: render::now(),
+        body: String::new(),
+        event: Some("leave".to_owned()),
+    };
+    locked.append(&message)?;
+    store.remove_cursor(&locked, channel, name)?;
+    drop(locked);
+
+    if json {
+        print!("{}", render::messages(&[&message], true));
+    } else {
+        println!("left {channel} as {name} (#{})", message.seq);
+    }
+    Ok(0)
+}
+
 pub(crate) fn list(store: &Store, name: Option<&str>, json: bool) -> Result<u8> {
     let mut out = String::new();
     for channel in store.channels()? {
@@ -241,6 +287,12 @@ pub(crate) fn list(store: &Store, name: Option<&str>, json: bool) -> Result<u8> 
             continue;
         };
         let participants = store.participants(&channel, &log.header)?;
+        let mut waiting = std::collections::BTreeMap::new();
+        for participant in &participants {
+            if let Some(since) = store.waiting(&channel, participant)? {
+                waiting.insert(participant.clone(), since);
+            }
+        }
         let last = log.messages.last().map_or(&log.header.ts, |m| &m.ts);
         let unread = match name {
             Some(name) => store
@@ -249,27 +301,56 @@ pub(crate) fn list(store: &Store, name: Option<&str>, json: bool) -> Result<u8> 
             None => None,
         };
         if json {
-            let row = serde_json::json!({
-                "channel": channel,
-                "origin": log.header.origin,
-                "messages": log.messages.len(),
-                "last": last,
-                "participants": participants,
-                "unread": unread,
-            });
-            let _ = writeln!(out, "{row}");
+            #[derive(serde::Serialize)]
+            struct ListRow<'a> {
+                channel: &'a str,
+                origin: &'a str,
+                messages: usize,
+                last: &'a str,
+                participants: &'a [String],
+                waiting: &'a std::collections::BTreeMap<String, String>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                unread: Option<usize>,
+            }
+            let row = ListRow {
+                channel: &channel,
+                origin: &log.header.origin,
+                messages: log.messages.len(),
+                last,
+                participants: &participants,
+                waiting: &waiting,
+                unread,
+            };
+            if let Ok(line) = serde_json::to_string(&row) {
+                let _ = writeln!(out, "{line}");
+            }
         } else {
+            let participant_list = if participants.is_empty() {
+                "none".to_owned()
+            } else {
+                participants
+                    .iter()
+                    .map(|p| {
+                        waiting.get(p).map_or_else(
+                            || escape_line(p),
+                            |since| {
+                                format!(
+                                    "{} (waiting since {})",
+                                    escape_line(p),
+                                    escape_line(&render::local_time(since))
+                                )
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             let _ = write!(
                 out,
-                "{channel}  {}  {} msgs  last {}  participants: {}",
-                home_short(&log.header.origin),
+                "{channel}  {}  {} msgs  last {}  participants: {participant_list}",
+                escape_line(&home_short(&log.header.origin)),
                 log.messages.len(),
-                render::local_time(last),
-                if participants.is_empty() {
-                    "none".to_owned()
-                } else {
-                    participants.join(", ")
-                }
+                escape_line(&render::local_time(last)),
             );
             if let Some(unread) = unread {
                 let _ = write!(out, "  {unread} unread");
@@ -284,12 +365,69 @@ pub(crate) fn list(store: &Store, name: Option<&str>, json: bool) -> Result<u8> 
     Ok(0)
 }
 
-pub(crate) fn delete(store: &Store, channel: &str) -> Result<u8> {
+pub(crate) fn delete(store: &Store, channel: &str, yes: bool) -> Result<u8> {
+    if !yes {
+        if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+            return Err(Error {
+                code: 2,
+                message: format!(
+                    "refusing to delete {channel} without confirmation; pass --yes to delete \
+                     (agents must not delete channels they did not create)"
+                ),
+            });
+        }
+        confirm_delete(store, channel)?;
+    }
     if !store.delete(channel)? {
         return Err(no_channel(channel));
     }
     println!("deleted {channel}");
     Ok(0)
+}
+
+fn confirm_delete(store: &Store, channel: &str) -> Result<()> {
+    let summary = match store.load(channel)? {
+        Some(log) => {
+            let participants = store.participants(channel, &log.header)?;
+            let mut waiting = Vec::new();
+            for p in &participants {
+                if store.waiting(channel, p)?.is_some() {
+                    waiting.push(escape_line(p));
+                }
+            }
+            let p_list = if participants.is_empty() {
+                "none".to_owned()
+            } else {
+                participants
+                    .iter()
+                    .map(|p| escape_line(p))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let w_part = if waiting.is_empty() {
+                String::new()
+            } else {
+                format!(" (waiting: {})", waiting.join(", "))
+            };
+            format!(
+                "{} message{}, participants {p_list}{w_part}",
+                log.messages.len(),
+                if log.messages.len() == 1 { "" } else { "s" }
+            )
+        }
+        None => "0 messages, participants none".to_owned(),
+    };
+    eprint!("delete channel {}: {summary}? [y/N] ", escape_line(channel));
+    let _ = std::io::stderr().flush();
+    let mut reply = String::new();
+    std::io::stdin()
+        .read_line(&mut reply)
+        .map_err(|e| Error::io("cannot read confirmation", e))?;
+    let trimmed = reply.trim();
+    if !trimmed.eq_ignore_ascii_case("y") && !trimmed.eq_ignore_ascii_case("yes") {
+        return Err(Error::new("aborted"));
+    }
+    Ok(())
 }
 
 /// The root of the current git worktree, or the current directory.

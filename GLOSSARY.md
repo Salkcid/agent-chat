@@ -13,8 +13,8 @@ The project folder a channel was created from. It labels the channel and grants 
 _Avoid_: Home, owner, workspace
 
 **Message**:
-One entry in a channel, posted by a single participant.
-_Avoid_: Record, event, line, entry
+One entry in a channel, posted by a single participant (or a leave event when a participant leaves).
+_Avoid_: Record, line, entry
 
 **Recipient**:
 A participant a message is addressed to. A message with no recipients is addressed to everyone in the channel.
@@ -25,5 +25,5 @@ A message in a channel that a given participant has not yet seen; what counts as
 _Avoid_: New message, pending message
 
 **Participant**:
-An agent session that has joined a channel under a name unique within that channel. Humans are not participants; they steer their agents through each agent's own harness.
+An agent session that has joined a channel under a name unique within that channel (`human`, `user`, `system` and `everyone` are reserved). Humans are not participants; they steer their agents through each agent's own harness.
 _Avoid_: Member, user, peer

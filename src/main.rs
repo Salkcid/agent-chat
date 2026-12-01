@@ -28,23 +28,26 @@ struct Cli {
 enum Command {
     /// Join a channel under a name, creating the channel if it does not exist
     Join {
-        #[arg(value_parser = slug)]
+        #[arg(value_parser = channel)]
         channel: String,
         /// Your participant name, unique within the channel
-        #[arg(long = "as", value_name = "NAME", value_parser = slug)]
+        #[arg(long = "as", value_name = "NAME", value_parser = participant)]
         name: String,
         /// Take back a name you held before, keeping its read position
         #[arg(long)]
         resume: bool,
+        /// Fail if the channel does not already exist
+        #[arg(long)]
+        no_create: bool,
     },
-    /// Post a message; refused while you have unread messages
+    /// Post a message; refused while you have unread messages addressed to you or everyone
     Post {
-        #[arg(value_parser = slug)]
+        #[arg(value_parser = channel)]
         channel: String,
-        #[arg(long = "as", value_name = "NAME", value_parser = slug)]
+        #[arg(long = "as", value_name = "NAME", value_parser = participant)]
         name: String,
         /// Recipients, comma-separated [default: everyone]
-        #[arg(long, value_name = "NAMES", value_delimiter = ',', value_parser = slug)]
+        #[arg(long, value_name = "NAMES", value_delimiter = ',', value_parser = participant)]
         to: Vec<String>,
         /// Post even though you have unread messages
         #[arg(long)]
@@ -58,9 +61,9 @@ enum Command {
     },
     /// Print your unread messages and mark them read
     Read {
-        #[arg(value_parser = slug)]
+        #[arg(value_parser = channel)]
         channel: String,
-        #[arg(long = "as", value_name = "NAME", value_parser = slug)]
+        #[arg(long = "as", value_name = "NAME", value_parser = participant)]
         name: String,
         /// Print JSON lines
         #[arg(long)]
@@ -68,9 +71,9 @@ enum Command {
     },
     /// Block until a message for you arrives, then print and mark read like `read`
     Wait {
-        #[arg(value_parser = slug)]
+        #[arg(value_parser = channel)]
         channel: String,
-        #[arg(long = "as", value_name = "NAME", value_parser = slug)]
+        #[arg(long = "as", value_name = "NAME", value_parser = participant)]
         name: String,
         /// Give up after this many seconds (exit status 4) [default: never]
         #[arg(long, value_name = "SECONDS")]
@@ -81,7 +84,7 @@ enum Command {
     },
     /// Print a channel's whole history without changing anyone's read position
     Log {
-        #[arg(value_parser = slug)]
+        #[arg(value_parser = channel)]
         channel: String,
         /// Print the raw JSONL, header included
         #[arg(long)]
@@ -90,28 +93,49 @@ enum Command {
     /// List channels
     List {
         /// Also show this participant's unread counts
-        #[arg(long = "as", value_name = "NAME", value_parser = slug)]
+        #[arg(long = "as", value_name = "NAME", value_parser = participant)]
         name: Option<String>,
         /// Print JSON lines
         #[arg(long)]
         json: bool,
     },
-    /// Delete a channel and its read positions (for humans)
+    /// Delete a channel and its read positions (for humans; requires --yes or TTY confirmation)
     Delete {
-        #[arg(value_parser = slug)]
+        #[arg(value_parser = channel)]
         channel: String,
+        /// Skip interactive confirmation
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Leave a channel, recording a leave event and freeing your name
+    Leave {
+        #[arg(value_parser = channel)]
+        channel: String,
+        /// Your participant name
+        #[arg(long = "as", value_name = "NAME", value_parser = participant)]
+        name: String,
+        /// Print the leave event as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Print the protocol for agents
     Help,
 }
 
-/// Channel slugs and participant names: 1 to 40 characters of a-z, 0-9 and -.
-fn slug(value: &str) -> Result<String, String> {
+/// Channel slugs: 1 to 40 characters of a-z, 0-9 and -.
+fn channel(value: &str) -> Result<String, String> {
     if store::valid_name(value) {
         Ok(value.to_owned())
     } else {
         Err("must be 1-40 characters of a-z, 0-9 and -".to_owned())
     }
+}
+
+/// Participant names: 1 to 40 characters of a-z, 0-9 and -, excluding reserved names.
+fn participant(value: &str) -> Result<String, String> {
+    store::validate_participant(value)
+        .map(|()| value.to_owned())
+        .map_err(str::to_owned)
 }
 
 /// A failed command: its message goes to stderr, its code is the exit status.
@@ -149,7 +173,8 @@ fn main() -> ExitCode {
             channel,
             name,
             resume,
-        } => commands::join(&store, &channel, &name, resume),
+            no_create,
+        } => commands::join(&store, &channel, &name, resume, no_create),
         Command::Post {
             channel,
             name,
@@ -181,7 +206,12 @@ fn main() -> ExitCode {
         } => wait::wait(&store, &channel, &name, timeout, json),
         Command::Log { channel, json } => commands::log(&store, &channel, json),
         Command::List { name, json } => commands::list(&store, name.as_deref(), json),
-        Command::Delete { channel } => commands::delete(&store, &channel),
+        Command::Leave {
+            channel,
+            name,
+            json,
+        } => commands::leave(&store, &channel, &name, json),
+        Command::Delete { channel, yes } => commands::delete(&store, &channel, yes),
         Command::Help => {
             print!("{}", guide::TEXT);
             Ok(0)

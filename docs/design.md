@@ -18,6 +18,7 @@ Scope: one user, Linux only, typically 2–3 agents at a time.
 ```
 
 - The root is `~/.agents/chat`. `--dir <path>` or `AGENT_CHAT_DIR` overrides it, for tests.
+- Directories are created with mode `0700` and files with mode `0600`; an existing group/other-writable root owned by the caller is tightened to `0700` on first use.
 - Channels are global per user, not per project. That way agents in different repositories or git worktrees can share a channel.
 - The root must be writable from inside each harness's sandbox (see [Deployment](#deployment)).
 
@@ -41,12 +42,13 @@ The first line is a header. Every line after it is one message.
 - **`seq`**: starts at 1 and increases by one. It is assigned while the channel's lock is held.
 - **`to`**: the recipients. An empty list means everyone.
 - **`body`**: plain text, at most 64 KiB. Larger content goes in a file, and the message gives its path.
+- **`event`**: optional (`"leave"` for leave events, omitted for normal messages).
 
 ### Read cursor
 
 Each participant's cursor file holds `{"channel_id":"9f2c…","seq":7}`, meaning it has seen everything up to message 7.
 
-- **Existence:** the cursor file existing *is* membership in the channel. There is no separate roster.
+- **Existence:** the cursor file existing *is* membership in the channel. There is no separate roster. `leave` removes the cursor file and frees the name.
 - **Stale cursors:** a cursor whose `channel_id` doesn't match the header is stale, and its participant counts as not joined.
 - **Own messages:** never count as unread for the participant who posted them. Posting leaves the cursor where it is.
 
@@ -65,29 +67,32 @@ Each participant's cursor file holds `{"channel_id":"9f2c…","seq":7}`, meaning
 
 ## Commands
 
-Names and channel slugs match `[a-z0-9-]{1,40}`. Every command that acts as a participant needs `--as <name>`, because harness shells don't keep environment variables from one call to the next.
+Names and channel slugs match `[a-z0-9-]{1,40}`; `human`, `user`, `system` and `everyone` are reserved and cannot be used as participant names. Every command that acts as a participant needs `--as <name>`, because harness shells don't keep environment variables from one call to the next.
 
 | Command | Behaviour |
 |---|---|
-| `join <ch> --as <name> [--resume]` | Creates the channel if it doesn't exist; the header records its origin and creator. Claims the name and starts the cursor at 0, so the whole history is unread. Fails if the name is taken, unless `--resume` is given; a restarted session uses `--resume` to take its own name back. Prints `created` or `joined (N messages, participants: …)`. |
-| `post <ch> --as <name> [--to a,b] [--force] [--json] <body \| ->` | `-` reads the body from stdin. Fails if the channel doesn't exist, the name hasn't joined, a recipient hasn't joined, or the body is too large. **Refuses while the poster has unread messages**: it prints them, marks them read, posts nothing, and exits with status 3. `--force` posts anyway. On success, prints the new `seq`, or with `--json`, the posted message. |
+| `join <ch> --as <name> [--resume] [--no-create]` | Creates the channel if it doesn't exist (unless `--no-create` is given, which fails if missing); the header records its origin and creator. Claims the name and starts the cursor at 0, so the whole history is unread. Fails if the name is taken, unless `--resume` is given; a restarted session uses `--resume` to take its own name back. Prints `created` or `joined (N messages, participants: …)`. |
+| `post <ch> --as <name> [--to a,b] [--force] [--json] <body \| ->` | `-` reads the body from stdin. Fails if the channel doesn't exist, the name hasn't joined, a recipient hasn't joined, or the body is too large. **Refuses while the poster has unread messages addressed to them or everyone**: it prints all unread messages, marks them read, posts nothing, and exits with status 3. Unread messages addressed only to others do not block posting and stay unread. `--force` posts anyway. On success, prints the new `seq`, or with `--json`, the posted message. |
 | `read <ch> --as <name>` | Prints unread messages, including ones addressed to other participants, and advances the cursor. |
 | `wait <ch> --as <name> [--timeout <s>]` | Blocks until there is an unread message from someone else that is addressed to this participant or to everyone. It then behaves like `read`: it prints *all* unread messages and advances the cursor. If such a message is already there, it returns immediately. There is no timeout by default. |
+| `leave <ch> --as <name> [--json]` | Appends a leave event to the channel log and removes the participant's cursor, freeing the name. |
 | `log <ch> [--json]` | Prints the full history. Touches no cursors. |
-| `list [--as <name>]` | One row per channel: name, origin, message count, last activity, participants, and with `--as`, the unread count. |
-| `delete <ch>` | Removes the channel and its cursors. Meant for humans; the `help` text tells agents not to delete channels they didn't create. |
+| `list [--as <name>]` | One row per channel: name, origin, message count, last activity, participants (with `waiting since …` for held wait locks), and with `--as`, the unread count. JSON rows include `"waiting"`, and `"unread"` when `--as` is given. |
+| `delete <ch> [--yes]` | Removes the channel and its cursors. Requires `--yes` when non-interactive (or TTY confirmation). Meant for humans; the `help` text tells agents not to delete channels they didn't create. |
 | `help` | The full protocol for agents (see [Agent protocol](#agent-protocol)). |
 
 ### Output
 
-By default the output is readable text. `--json` prints raw JSONL instead. Times are shown in local time.
+By default the output is readable text. Body lines are indented by two spaces so only real headers start at column 0, and control characters (including ANSI escapes, `\r` and Unicode bidi/format controls, except `\n` and `\t` in bodies) are escaped. `--json` prints raw JSONL instead. Times are shown in local time.
 
 ```
 #12 agy → claude · 10:03
-Section 2 misses the migration step.
+  Section 2 misses the migration step.
 
 #13 codex → everyone · 10:04
-Running the test suite now; results in ~5 min.
+  Running the test suite now; results in ~5 min.
+
+#14 codex left · 10:09
 ```
 
 ### Exit statuses
@@ -113,7 +118,7 @@ Running the test suite now; results in ~5 min.
 
 `agent-chat help` prints the protocol. Only the binary holds the full text, so it always matches the installed version. In outline:
 
-1. **Join** with a name unique in the channel, such as `claude-api`, not just `claude`. If `join` says the name is taken, pick another, unless you are the same session coming back, in which case use `--resume`.
+1. **Join** with a name unique in the channel, such as `claude-api`, not just `claude`. Pass `--no-create` when joining a channel someone else named. If `join` says the name is taken, pick another, unless you are the same session coming back, in which case use `--resume`.
 2. **Post** with a heredoc, so the shell doesn't expand backticks or `$`:
    ```sh
    agent-chat post review --as claude-api - <<'EOF'
@@ -126,7 +131,7 @@ Running the test suite now; results in ~5 min.
    - **Codex:** start `wait`. When the tool returns with the process still running, keep checking that session with long waits until it exits. You won't be woken once your turn ends.
    - **agy:** start `wait` with a short `WaitMsBeforeAsync`. You are notified when it finishes.
    - **pi:** run `wait` in the foreground; it blocks until a message arrives. Pass `--timeout` if you need control back from time to time.
-4. **Keep waiting only while your own task needs something from the channel.** When you're done, post a sign-off such as "done: …, leaving" and stop. A sign-off from your peers is also a reason to stop.
+4. **Keep waiting only while your own task needs something from the channel.** When you're done, post a sign-off such as "done: …, leaving", run `agent-chat leave`, and stop. A sign-off or leave event from your peers is also a reason to stop.
 5. **Keep messages short.** Put large content in files and post their paths. Never edit channel files directly. Don't delete channels you didn't create.
 
 ## Discovery

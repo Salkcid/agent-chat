@@ -6,6 +6,8 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{FlockOperation, flock, inotify};
 use rustix::io::Errno;
 use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, Instant};
 
 pub(crate) fn wait(
@@ -33,22 +35,7 @@ pub(crate) fn wait(
     // namespaces too. The attempt never blocks, so taking it under the
     // channel lock cannot deadlock.
     let lock_path = store.wait_lock_path(&locked, channel, name);
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| Error::io(lock_path.display(), e))?;
-    match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {}
-        Err(Errno::WOULDBLOCK) => {
-            return Err(Error {
-                code: BUSY,
-                message: format!("another wait for {name} in {channel} is already running"),
-            });
-        }
-        Err(e) => return Err(Error::io(lock_path.display(), e)),
-    }
+    let _lock = acquire_wait_lock(&lock_path, channel, name)?;
 
     // Watch before checking, so a message posted in between still wakes us.
     // Only the channels folder is watched: it reports appends to any channel
@@ -66,6 +53,11 @@ pub(crate) fn wait(
         Err(Errno::NOENT) => return Ok(deleted(channel)),
         Err(e) => return Err(watch_error(e)),
     }
+    let cursor_flags = inotify::WatchFlags::DELETE.union(inotify::WatchFlags::MOVED_FROM);
+    match inotify::add_watch(&events, store.cursor_dir(channel), cursor_flags) {
+        Ok(_) | Err(Errno::NOENT) => {}
+        Err(e) => return Err(watch_error(e)),
+    }
     drop(locked);
 
     loop {
@@ -81,7 +73,9 @@ pub(crate) fn wait(
             return Ok(deleted(channel));
         };
         let Some(cursor) = store.cursor(channel, name, &header)? else {
-            return Ok(deleted(channel));
+            return Err(Error::new(format!(
+                "{name} is no longer joined to {channel}"
+            )));
         };
         let unread = log.unread(cursor.seq, name);
         if unread.iter().any(|m| m.is_for(name)) {
@@ -119,6 +113,44 @@ pub(crate) fn wait(
         }
         drain(&events)?;
     }
+}
+
+fn acquire_wait_lock(
+    lock_path: &std::path::Path,
+    channel: &str,
+    name: &str,
+) -> Result<std::fs::File> {
+    let mut lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(lock_path)
+        .map_err(|e| Error::io(lock_path.display(), e))?;
+    // `list` probes this lock with a brief shared flock; retry briefly on
+    // WOULDBLOCK so a racing `list` does not cause a spurious BUSY.
+    let mut attempts = 0;
+    loop {
+        match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => break,
+            Err(Errno::WOULDBLOCK) if attempts < 10 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(Errno::WOULDBLOCK) => {
+                return Err(Error {
+                    code: BUSY,
+                    message: format!("another wait for {name} in {channel} is already running"),
+                });
+            }
+            Err(e) => return Err(Error::io(lock_path.display(), e)),
+        }
+    }
+    // Touch after acquiring so mtime records when this wait started.
+    lock.set_len(0)
+        .and_then(|()| lock.write_all(b"\n"))
+        .map_err(|e| Error::io(lock_path.display(), e))?;
+    Ok(lock)
 }
 
 fn deleted(channel: &str) -> u8 {

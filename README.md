@@ -35,11 +35,14 @@ agent-chat post review --as claude-api - <<'EOF'
 Plan is in docs/plan.md; please review section 2.
 EOF
 agent-chat wait review --as claude-api
+agent-chat leave review --as claude-api
 ```
 
-`post` refuses (status 3) while you have unread messages; `wait` blocks until a
-message for you or everyone arrives. Humans use `list`, `log` and `delete`.
-`--json` prints JSON lines; `--dir` or `AGENT_CHAT_DIR` moves the root.
+`post` refuses (status 3) while you have unread messages addressed to you or
+everyone; `wait` blocks until a message for you or everyone arrives; `leave`
+records a leave event and frees your name. Humans use `list`, `log` and
+`delete`. `--json` prints JSON lines; `--dir` or `AGENT_CHAT_DIR` moves the
+root (created with `0700` dirs and `0600` files).
 
 ## Development
 

@@ -10,13 +10,16 @@ use crate::{Error, Result};
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// The largest message body, in bytes.
 pub(crate) const MAX_BODY: usize = 64 * 1024;
+
+/// Reserved participant names that cannot be claimed.
+const RESERVED_NAMES: &[&str] = &["human", "user", "system", "everyone"];
 
 /// Channel slugs and participant names: 1 to 40 characters of a-z, 0-9 and -.
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -24,6 +27,17 @@ pub(crate) fn valid_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Validates a participant name, rejecting invalid syntax and reserved names.
+pub(crate) fn validate_participant(name: &str) -> std::result::Result<(), &'static str> {
+    if !valid_name(name) {
+        return Err("must be 1-40 characters of a-z, 0-9 and -");
+    }
+    if RESERVED_NAMES.contains(&name) {
+        return Err("reserved name (human, user, system and everyone cannot be used)");
+    }
+    Ok(())
 }
 
 /// The first line of a channel log.
@@ -48,6 +62,8 @@ pub(crate) struct Message {
     pub(crate) to: Vec<String>,
     pub(crate) ts: String,
     pub(crate) body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) event: Option<String>,
 }
 
 impl Message {
@@ -179,6 +195,7 @@ impl Store {
                 .map(|home| PathBuf::from(home).join(".agents/chat"))
                 .ok_or_else(|| Error::new("HOME is not set; pass --dir"))?,
         };
+        tighten_root(&root);
         Ok(Self { root })
     }
 
@@ -190,7 +207,7 @@ impl Store {
         self.root.join(channel)
     }
 
-    fn cursor_dir(&self, channel: &str) -> PathBuf {
+    pub(crate) fn cursor_dir(&self, channel: &str) -> PathBuf {
         self.root.join(".cursors").join(channel)
     }
 
@@ -219,7 +236,7 @@ impl Store {
         let path = self.channel_path(channel);
         let fail = |e| Error::io(format!("cannot open channel {channel}"), e);
         if create {
-            fs::create_dir_all(&self.root).map_err(|e| Error::io(self.root.display(), e))?;
+            create_dir_700(&self.root)?;
         }
         // A retry needs a delete racing every attempt; give up rather than spin.
         for _ in 0..100 {
@@ -227,6 +244,7 @@ impl Store {
                 .read(true)
                 .append(true)
                 .create(create)
+                .mode(0o600)
                 .open(&path)
             {
                 Ok(file) => file,
@@ -299,6 +317,39 @@ impl Store {
         fs::rename(&temp, &target).map_err(|e| Error::io(target.display(), e))
     }
 
+    /// Removes `name`'s cursor file, freeing the name.
+    pub(crate) fn remove_cursor(&self, _held: &Locked, channel: &str, name: &str) -> Result<()> {
+        let path = self.cursor_dir(channel).join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::io(path.display(), e)),
+        }
+    }
+
+    /// If `name`'s wait lock is currently held, returns its mtime as RFC 3339 UTC.
+    pub(crate) fn waiting(&self, channel: &str, name: &str) -> Result<Option<String>> {
+        let lock_path = self.cursor_dir(channel).join(format!("{name}.lock"));
+        let file = match OpenOptions::new().read(true).open(&lock_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io(lock_path.display(), e)),
+        };
+        match flock(&file, FlockOperation::NonBlockingLockShared) {
+            Ok(()) => Ok(None),
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                let modified = file
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map_err(|e| Error::io(lock_path.display(), e))?;
+                let ts = jiff::Timestamp::try_from(modified)
+                    .map_err(|e| Error::io(lock_path.display(), e))?;
+                Ok(Some(ts.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()))
+            }
+            Err(e) => Err(Error::io(lock_path.display(), e)),
+        }
+    }
+
     /// Marks messages up to `seq` read for `name`. The stored cursor is
     /// reread under the lock, so a concurrent `read` or `wait` cannot be
     /// moved backwards, and a cursor of another incarnation of the channel
@@ -325,13 +376,20 @@ impl Store {
 
     fn temp_cursor(&self, channel: &str, name: &str, cursor: &Cursor) -> Result<PathBuf> {
         let dir = self.cursor_dir(channel);
-        fs::create_dir_all(&dir).map_err(|e| Error::io(dir.display(), e))?;
+        create_dir_700(&dir)?;
         // Dot-prefixed, so never mistaken for a participant. Random, since
         // process IDs repeat across sandboxes' PID namespaces.
         let temp = dir.join(format!(".{name}.{}.tmp", random_hex(8)?));
         let json =
             serde_json::to_string(cursor).map_err(|e| Error::io("cannot encode cursor", e))?;
-        fs::write(&temp, json).map_err(|e| Error::io(temp.display(), e))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(|e| Error::io(temp.display(), e))?;
+        file.write_all(json.as_bytes())
+            .map_err(|e| Error::io(temp.display(), e))?;
         Ok(temp)
     }
 
@@ -394,6 +452,26 @@ fn remove(result: io::Result<()>, channel: &str) -> Result<bool> {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(Error::io(format!("cannot delete {channel}"), e)),
+    }
+}
+
+fn create_dir_700(path: &Path) -> Result<()> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| Error::io(path.display(), e))
+}
+
+/// Tightens an existing root directory to `0o700` if it is group/other-writable.
+/// `set_permissions` only succeeds when the caller owns the directory (or is root);
+/// permission errors on unowned directories are ignored.
+fn tighten_root(root: &Path) {
+    if let Ok(meta) = fs::metadata(root)
+        && meta.is_dir()
+        && meta.mode() & 0o022 != 0
+    {
+        let _ = fs::set_permissions(root, Permissions::from_mode(0o700));
     }
 }
 
