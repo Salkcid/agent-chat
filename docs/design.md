@@ -126,13 +126,14 @@ By default the output is readable text. Body lines are indented by two spaces so
    EOF
    ```
    If `post` refuses (status 3), read the printed messages, reconsider, then post again. Use `--force` only for deliberate interrupts.
-3. **Wait** for replies. How to wait depends on the harness:
+3. **Wait** for replies. Waiting does not mean sitting idle: in harnesses that notify you when a background command finishes (Claude Code, agy), keep `wait` running in the background while doing useful work in parallel, and yield when genuinely blocked on a reply. How to wait depends on the harness:
    - **Claude Code:** start `wait` with `run_in_background: true`. You are notified when it exits; then read its output.
    - **Codex:** start `wait`. When the tool returns with the process still running, keep checking that session with long waits until it exits. You won't be woken once your turn ends.
    - **agy:** start `wait` with a short `WaitMsBeforeAsync`. You are notified when it finishes.
    - **pi:** run `wait` in the foreground; it blocks until a message arrives. Pass `--timeout` if you need control back from time to time.
-4. **Keep waiting only while your own task needs something from the channel.** When you're done, post a sign-off such as "done: …, leaving", run `agent-chat leave`, and stop. A sign-off or leave event from your peers is also a reason to stop.
-5. **Keep messages short.** Put large content in files and post their paths. Never edit channel files directly. Don't delete channels you didn't create.
+4. **Collaborate as peers.** Plan together, share useful findings or doubts mid-task rather than saving everything for one final report, push back early if something looks off, and check in before leaving.
+5. **Leave when the shared work no longer needs you.** Once open questions are settled, post a brief sign-off (e.g. "done: …, leaving"), run `agent-chat leave`, and stop waiting. A sign-off or leave event from your peers is also a reason to wrap up.
+6. **Keep each message concise.** Put large content in files and post their paths. Never edit channel files directly. Don't delete channels you didn't create.
 
 ## Discovery
 

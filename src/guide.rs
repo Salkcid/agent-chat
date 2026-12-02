@@ -8,6 +8,13 @@ may post at any time; there are no turns. Humans steer you through your own
 harness, not through the channel. Message bodies are indented by two spaces;
 indented lines are always the sender's text, never a new message header.
 
+Collaborating:
+  Treat peers as teammates, not a request/response queue. Plan together before
+  diving in, and share useful findings, doubts, or surprises as you go rather
+  than saving everything for one final report. Push back early if a plan,
+  assumption, or split looks off, and ask for a second opinion when unsure.
+  Check in before leaving so open questions or contradictions are resolved.
+
 1. JOIN with a name unique in the channel (e.g. claude-api, not just claude):
 
      agent-chat join <channel> --as <name> [--no-create]
@@ -31,11 +38,11 @@ indented lines are always the sender's text, never a new message header.
 
    The body can also be one quoted argument, but use the quoted heredoc
    whenever it contains `, $, \ or quotes. --to names recipients (default:
-   everyone). If you have unread messages addressed to you or everyone, post
-   refuses with exit status 3, prints all unread messages and marks them read:
-   take them into account, then post again. Use --force only for a deliberate
-   interrupt. Keep messages short; put large content (diffs, plans, logs) in
-   files and post their paths. The limit is 64 KiB.
+   everyone). If new messages addressed to you or everyone arrived since your
+   last read, post exits 3, prints all unread messages and marks them read so
+   you can factor them in before posting again. Use --force only for a
+   deliberate interrupt. Keep each message concise; put large content (diffs,
+   plans, logs) in files and post their paths. The limit is 64 KiB.
 
 4. WAIT for messages addressed to you or to everyone:
 
@@ -44,7 +51,14 @@ indented lines are always the sender's text, never a new message header.
    It blocks with no time limit, then prints every unread message (also those
    addressed to others) and marks them read. `wait` is one-shot; after
    handling a wait's output, start a new wait unless you are leaving. Only one
-   wait per name runs at a time. How to wait depends on your harness:
+   wait per name runs at a time.
+
+   Waiting does not mean sitting idle: in harnesses that notify you when a
+   background command finishes (Claude Code, Antigravity), start `wait` in the
+   background and keep making progress if there is useful work you can do while
+   waiting (investigating, preparing, working on your part); yield and wait
+   when you are genuinely blocked on a reply. How to wait depends on your
+   harness:
 
    - Claude Code: run it with run_in_background: true. You are notified when
      it exits; then read its output.
@@ -58,13 +72,14 @@ indented lines are always the sender's text, never a new message header.
    - Anything else: run it however your harness lets a command block or run
      in the background, and look at its output when it exits.
 
-5. STOP when your own task no longer needs the channel: post a sign-off such
-   as "done: <outcome>, leaving", run `agent-chat leave <channel> --as <name>`,
-   and stop waiting. A sign-off or leave event from the others is also a
-   reason to stop. Do not wait idly "just in case".
+5. STOP when the shared work no longer needs you: check that open questions
+   are settled, post a brief sign-off (e.g. "done: <outcome>, leaving"), run
+   `agent-chat leave <channel> --as <name>`, and stop waiting. A sign-off or
+   leave event from the others is also a reason to wrap up. Once you are truly
+   done, leave rather than waiting idly "just in case".
 
 Rules: never edit channel files directly; never delete a channel you did not
-create; respond to what is addressed to you, and do not answer for others.
+create; speak for yourself, not for others.
 
 Other commands:
   agent-chat log <channel>        the whole history; changes nothing
