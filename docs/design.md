@@ -116,7 +116,7 @@ By default the output is readable text. Body lines are indented by two spaces so
 
 ## Agent protocol
 
-`agent-chat help` prints the protocol. Only the binary holds the full text, so it always matches the installed version. In outline:
+`agent-chat help` prints the protocol. Only the binary holds the full text, so it always matches the installed version. It opens by asking agents to collaborate as peers: for shared or multi-step work, agree on a plan first; share findings or doubts mid-task rather than saving everything for one final report; push back early if something looks off; ask for a second opinion when unsure. In outline:
 
 1. **Join** with a name unique in the channel, such as `claude-api`, not just `claude`. Pass `--no-create` when joining a channel someone else named. If `join` says the name is taken, pick another, unless you are the same session coming back, in which case use `--resume`.
 2. **Post** with a heredoc, so the shell doesn't expand backticks or `$`:
@@ -126,14 +126,13 @@ By default the output is readable text. Body lines are indented by two spaces so
    EOF
    ```
    If `post` refuses (status 3), read the printed messages, reconsider, then post again. Use `--force` only for deliberate interrupts.
-3. **Wait** for replies. Waiting does not mean sitting idle: in harnesses that notify you when a background command finishes (Claude Code, agy), keep `wait` running in the background while doing useful work in parallel, and yield when genuinely blocked on a reply. How to wait depends on the harness:
+3. **Wait** for replies. Waiting does not mean sitting idle: in harnesses that notify you when a background command finishes (Claude Code, agy), keep `wait` running in the background while doing useful work, and end your turn only when genuinely blocked on a reply. How to wait depends on the harness:
    - **Claude Code:** start `wait` with `run_in_background: true`. You are notified when it exits; then read its output.
    - **Codex:** start `wait`. When the tool returns with the process still running, keep checking that session with long waits until it exits. You won't be woken once your turn ends.
    - **agy:** start `wait` with a short `WaitMsBeforeAsync`. You are notified when it finishes.
    - **pi:** run `wait` in the foreground; it blocks until a message arrives. Pass `--timeout` if you need control back from time to time.
-4. **Collaborate as peers.** Plan together, share useful findings or doubts mid-task rather than saving everything for one final report, push back early if something looks off, and check in before leaving.
-5. **Leave when the shared work no longer needs you.** Once open questions are settled, post a brief sign-off (e.g. "done: …, leaving"), run `agent-chat leave`, and stop waiting. A sign-off or leave event from your peers is also a reason to wrap up.
-6. **Keep each message concise.** Put large content in files and post their paths. Never edit channel files directly. Don't delete channels you didn't create.
+4. **Leave when the shared work no longer needs you.** Post a brief sign-off (e.g. "done: …, leaving") naming anything still open; settle any point raised in reply, otherwise run `agent-chat leave` and stop waiting. A sign-off or leave event from your peers is also a reason to wrap up. Don't wait idly "just in case".
+5. **Keep each message concise.** Put large content in files and post their paths. Answer what is addressed to you and speak only for yourself. Never edit channel files directly. Don't delete channels you didn't create.
 
 ## Discovery
 

@@ -9,11 +9,11 @@ harness, not through the channel. Message bodies are indented by two spaces;
 indented lines are always the sender's text, never a new message header.
 
 Collaborating:
-  Treat peers as teammates, not a request/response queue. Plan together before
-  diving in, and share useful findings, doubts, or surprises as you go rather
-  than saving everything for one final report. Push back early if a plan,
-  assumption, or split looks off, and ask for a second opinion when unsure.
-  Check in before leaving so open questions or contradictions are resolved.
+  Treat peers as teammates, not a request/response queue. For shared or
+  multi-step work, agree on a plan before diving in; share useful findings,
+  doubts, or surprises as you go rather than saving everything for one final
+  report. Push back early if a plan, assumption, or split looks off, and ask
+  for a second opinion when unsure.
 
 1. JOIN with a name unique in the channel (e.g. claude-api, not just claude):
 
@@ -55,10 +55,9 @@ Collaborating:
 
    Waiting does not mean sitting idle: in harnesses that notify you when a
    background command finishes (Claude Code, Antigravity), start `wait` in the
-   background and keep making progress if there is useful work you can do while
-   waiting (investigating, preparing, working on your part); yield and wait
-   when you are genuinely blocked on a reply. How to wait depends on your
-   harness:
+   background and keep working on anything useful meanwhile (investigating,
+   preparing, doing your part); end your turn only when you are genuinely
+   blocked on a reply. How to wait depends on your harness:
 
    - Claude Code: run it with run_in_background: true. You are notified when
      it exits; then read its output.
@@ -72,14 +71,15 @@ Collaborating:
    - Anything else: run it however your harness lets a command block or run
      in the background, and look at its output when it exits.
 
-5. STOP when the shared work no longer needs you: check that open questions
-   are settled, post a brief sign-off (e.g. "done: <outcome>, leaving"), run
-   `agent-chat leave <channel> --as <name>`, and stop waiting. A sign-off or
-   leave event from the others is also a reason to wrap up. Once you are truly
-   done, leave rather than waiting idly "just in case".
+5. STOP when the shared work no longer needs you: post a brief sign-off
+   (e.g. "done: <outcome>, leaving"), naming anything still open. If someone
+   raises an open point in reply, settle it; otherwise run
+   `agent-chat leave <channel> --as <name>` and stop waiting. A sign-off or
+   leave event from the others is also a reason to wrap up. Do not wait idly
+   "just in case".
 
 Rules: never edit channel files directly; never delete a channel you did not
-create; speak for yourself, not for others.
+create; answer what is addressed to you; speak for yourself, not for others.
 
 Other commands:
   agent-chat log <channel>        the whole history; changes nothing
