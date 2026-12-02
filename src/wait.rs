@@ -129,28 +129,23 @@ fn acquire_wait_lock(
         .map_err(|e| Error::io(lock_path.display(), e))?;
     // `list` probes this lock with a brief shared flock; retry briefly on
     // WOULDBLOCK so a racing `list` does not cause a spurious BUSY.
-    let mut attempts = 0;
-    loop {
+    for _ in 0..10 {
         match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => break,
-            Err(Errno::WOULDBLOCK) if attempts < 10 => {
-                attempts += 1;
-                std::thread::sleep(Duration::from_millis(20));
+            Ok(()) => {
+                // Touch after acquiring so mtime records when this wait started.
+                lock.set_len(0)
+                    .and_then(|()| lock.write_all(b"\n"))
+                    .map_err(|e| Error::io(lock_path.display(), e))?;
+                return Ok(lock);
             }
-            Err(Errno::WOULDBLOCK) => {
-                return Err(Error {
-                    code: BUSY,
-                    message: format!("another wait for {name} in {channel} is already running"),
-                });
-            }
+            Err(Errno::WOULDBLOCK) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(Error::io(lock_path.display(), e)),
         }
     }
-    // Touch after acquiring so mtime records when this wait started.
-    lock.set_len(0)
-        .and_then(|()| lock.write_all(b"\n"))
-        .map_err(|e| Error::io(lock_path.display(), e))?;
-    Ok(lock)
+    Err(Error {
+        code: BUSY,
+        message: format!("another wait for {name} in {channel} is already running"),
+    })
 }
 
 fn deleted(channel: &str) -> u8 {

@@ -4,7 +4,7 @@ use crate::render::{self, escape_line, home_short};
 use crate::store::{Cursor, Header, MAX_BODY, Message, Store, no_channel, random_hex};
 use crate::{Error, Result, UNREAD};
 use std::fmt::Write as _;
-use std::io::{IsTerminal, Read, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -365,9 +365,32 @@ pub(crate) fn list(store: &Store, name: Option<&str>, json: bool) -> Result<u8> 
     Ok(0)
 }
 
+struct DeleteIo<'a> {
+    stdin_tty: bool,
+    stderr_tty: bool,
+    input: &'a mut dyn BufRead,
+    prompt_out: &'a mut dyn Write,
+}
+
 pub(crate) fn delete(store: &Store, channel: &str, yes: bool) -> Result<u8> {
+    let stdin = std::io::stdin();
+    let stderr = std::io::stderr();
+    delete_with(
+        store,
+        channel,
+        yes,
+        &mut DeleteIo {
+            stdin_tty: stdin.is_terminal(),
+            stderr_tty: stderr.is_terminal(),
+            input: &mut stdin.lock(),
+            prompt_out: &mut stderr.lock(),
+        },
+    )
+}
+
+fn delete_with(store: &Store, channel: &str, yes: bool, io: &mut DeleteIo<'_>) -> Result<u8> {
     if !yes {
-        if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        if !io.stdin_tty || !io.stderr_tty {
             return Err(Error {
                 code: 2,
                 message: format!(
@@ -376,7 +399,7 @@ pub(crate) fn delete(store: &Store, channel: &str, yes: bool) -> Result<u8> {
                 ),
             });
         }
-        confirm_delete(store, channel)?;
+        confirm_delete(store, channel, io.input, io.prompt_out)?;
     }
     if !store.delete(channel)? {
         return Err(no_channel(channel));
@@ -385,7 +408,12 @@ pub(crate) fn delete(store: &Store, channel: &str, yes: bool) -> Result<u8> {
     Ok(0)
 }
 
-fn confirm_delete(store: &Store, channel: &str) -> Result<()> {
+fn confirm_delete(
+    store: &Store,
+    channel: &str,
+    input: &mut dyn BufRead,
+    prompt_out: &mut dyn Write,
+) -> Result<()> {
     let summary = match store.load(channel)? {
         Some(log) => {
             let participants = store.participants(channel, &log.header)?;
@@ -417,10 +445,14 @@ fn confirm_delete(store: &Store, channel: &str) -> Result<()> {
         }
         None => "0 messages, participants none".to_owned(),
     };
-    eprint!("delete channel {}: {summary}? [y/N] ", escape_line(channel));
-    let _ = std::io::stderr().flush();
+    let _ = write!(
+        prompt_out,
+        "delete channel {}: {summary}? [y/N] ",
+        escape_line(channel)
+    );
+    let _ = prompt_out.flush();
     let mut reply = String::new();
-    std::io::stdin()
+    input
         .read_line(&mut reply)
         .map_err(|e| Error::io("cannot read confirmation", e))?;
     let trimmed = reply.trim();
@@ -446,4 +478,154 @@ fn origin() -> String {
             .display()
             .to_string()
     })
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "unit tests fail loudly on unexpected setup errors"
+)]
+mod tests {
+    use super::*;
+    use std::io::Cursor as IoCursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempStore {
+        dir: PathBuf,
+        store: Store,
+    }
+
+    impl TempStore {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "agent-chat-cmd-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = Store::new(Some(dir.clone())).unwrap();
+            Self { dir, store }
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn delete_requires_both_stdin_and_stderr_to_be_terminals() {
+        let tmp = TempStore::new();
+        join(&tmp.store, "c", "a", false, false).unwrap();
+
+        for (stdin_tty, stderr_tty) in [(true, false), (false, true)] {
+            let mut input = IoCursor::new(b"y\n");
+            let mut prompt = Vec::new();
+            let err = delete_with(
+                &tmp.store,
+                "c",
+                false,
+                &mut DeleteIo {
+                    stdin_tty,
+                    stderr_tty,
+                    input: &mut input,
+                    prompt_out: &mut prompt,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, 2);
+            assert!(tmp.store.channel_path("c").exists());
+        }
+    }
+
+    #[test]
+    fn delete_confirmation_accepts_y_and_yes_and_aborts_otherwise() {
+        let tmp = TempStore::new();
+        join(&tmp.store, "c", "a", false, false).unwrap();
+        post(
+            &tmp.store,
+            &Post {
+                channel: "c",
+                name: "a",
+                to: Vec::new(),
+                force: false,
+                json: false,
+                body: "hi",
+            },
+        )
+        .unwrap();
+
+        let mut prompt = Vec::new();
+        let err = delete_with(
+            &tmp.store,
+            "c",
+            false,
+            &mut DeleteIo {
+                stdin_tty: true,
+                stderr_tty: true,
+                input: &mut IoCursor::new(b"n\n"),
+                prompt_out: &mut prompt,
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("aborted"));
+        assert_eq!(
+            String::from_utf8(prompt).unwrap(),
+            "delete channel c: 1 message, participants a? [y/N] "
+        );
+        assert!(tmp.store.channel_path("c").exists());
+
+        let err = delete_with(
+            &tmp.store,
+            "c",
+            false,
+            &mut DeleteIo {
+                stdin_tty: true,
+                stderr_tty: true,
+                input: &mut IoCursor::new(b"\n"),
+                prompt_out: &mut Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("aborted"));
+        assert!(tmp.store.channel_path("c").exists());
+
+        assert_eq!(
+            delete_with(
+                &tmp.store,
+                "c",
+                false,
+                &mut DeleteIo {
+                    stdin_tty: true,
+                    stderr_tty: true,
+                    input: &mut IoCursor::new(b"y\n"),
+                    prompt_out: &mut Vec::new(),
+                },
+            )
+            .unwrap(),
+            0
+        );
+        assert!(!tmp.store.channel_path("c").exists());
+
+        join(&tmp.store, "d", "a", false, false).unwrap();
+        assert_eq!(
+            delete_with(
+                &tmp.store,
+                "d",
+                false,
+                &mut DeleteIo {
+                    stdin_tty: true,
+                    stderr_tty: true,
+                    input: &mut IoCursor::new(b"YES\n"),
+                    prompt_out: &mut Vec::new(),
+                },
+            )
+            .unwrap(),
+            0
+        );
+        assert!(!tmp.store.channel_path("d").exists());
+    }
 }

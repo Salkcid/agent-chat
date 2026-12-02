@@ -538,10 +538,10 @@ fn wait_times_out() {
 #[test]
 fn wait_needs_a_channel_and_membership() {
     let chat = Chat::new();
-    chat.run(&["wait", "nope", "--as", "a"])
+    chat.run(&["wait", "nope", "--as", "a", "--timeout", "0"])
         .fails(1, "no channel nope");
     chat.join("c", &["a"]);
-    chat.run(&["wait", "c", "--as", "b"])
+    chat.run(&["wait", "c", "--as", "b", "--timeout", "0"])
         .fails(1, "b has not joined c");
 }
 
@@ -746,6 +746,11 @@ fn unreadable_files_are_errors_not_absences() {
     fs::create_dir(chat.dir.join(".cursors/c/b")).unwrap();
     chat.run(&["read", "c", "--as", "b"])
         .fails(1, ".cursors/c/b");
+
+    let lock_chat = Chat::new();
+    lock_chat.join("c", &["a"]);
+    std::os::unix::fs::symlink("a.lock", lock_chat.dir.join(".cursors/c/a.lock")).unwrap();
+    lock_chat.run(&["list"]).fails(1, ".cursors/c/a.lock");
 }
 
 #[test]
@@ -1135,6 +1140,11 @@ fn files_and_dirs_are_private_even_under_umask_000() {
     run_umask0(&["list"]).ok();
     assert_eq!(mode(&root), 0o700);
     assert_eq!(mode(&marker), 0o644);
+
+    // A non-writable group/other mode such as 0o755 is left alone.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    run_umask0(&["list"]).ok();
+    assert_eq!(mode(&root), 0o755);
 }
 
 #[test]
@@ -1294,4 +1304,30 @@ fn join_no_create_requires_existing_channel() {
         .ok()
         .stdout();
     assert!(resumed.starts_with("resumed c as b:"), "{resumed}");
+}
+
+#[test]
+fn read_renders_multiple_recipients_comma_separated() {
+    let chat = Chat::new();
+    chat.join("c", &["a", "b", "d"]);
+    chat.run(&["post", "c", "--as", "a", "--to", "b,d", "for both"])
+        .ok();
+    let out = chat.run(&["read", "c", "--as", "b"]).ok().stdout();
+    assert!(out.contains("#1 a → b, d · "), "{out}");
+}
+
+#[test]
+fn wait_retries_past_brief_shared_lock() {
+    use rustix::fs::{FlockOperation, flock};
+
+    let chat = Chat::new();
+    chat.join("c", &["a"]);
+    let lock_file = File::create(chat.dir.join(".cursors/c/a.lock")).unwrap();
+    flock(&lock_file, FlockOperation::LockShared).unwrap();
+
+    let waiting = chat.spawn(&["wait", "c", "--as", "a", "--timeout", "0"]);
+    sleep(Duration::from_millis(60));
+    drop(lock_file);
+
+    finish(waiting, Duration::from_secs(5)).fails(4, "within 0s");
 }

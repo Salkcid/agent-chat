@@ -320,11 +320,7 @@ impl Store {
     /// Removes `name`'s cursor file, freeing the name.
     pub(crate) fn remove_cursor(&self, _held: &Locked, channel: &str, name: &str) -> Result<()> {
         let path = self.cursor_dir(channel).join(name);
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Error::io(path.display(), e)),
-        }
+        fs::remove_file(&path).map_err(|e| Error::io(path.display(), e))
     }
 
     /// If `name`'s wait lock is currently held, returns its mtime as RFC 3339 UTC.
