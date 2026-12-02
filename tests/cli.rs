@@ -1322,12 +1322,49 @@ fn wait_retries_past_brief_shared_lock() {
 
     let chat = Chat::new();
     chat.join("c", &["a"]);
-    let lock_file = File::create(chat.dir.join(".cursors/c/a.lock")).unwrap();
+    let lock_path = chat.dir.join(".cursors/c/a.lock");
+    let lock_file = File::create(&lock_path).unwrap();
     flock(&lock_file, FlockOperation::LockShared).unwrap();
 
-    let waiting = chat.spawn(&["wait", "c", "--as", "a", "--timeout", "0"]);
-    sleep(Duration::from_millis(60));
+    let mut waiting = chat.spawn(&["wait", "c", "--as", "a", "--timeout", "0"]);
+    // `wait` opens the lock file right before its first flock, so once it is
+    // open the child is trying the lock. Hold it a little longer, well inside
+    // the ~200ms retry budget, so the first attempt hits WOULDBLOCK.
+    wait_until_open(&mut waiting, &lock_path, Duration::from_secs(5));
+    sleep(Duration::from_millis(50));
+    assert_running(&mut waiting);
     drop(lock_file);
 
     finish(waiting, Duration::from_secs(5)).fails(4, "within 0s");
+}
+
+/// Waits until `child` has `path` open, panicking if it exits or `limit` passes.
+fn wait_until_open(child: &mut Child, path: &Path, limit: Duration) {
+    let target = fs::canonicalize(path).unwrap();
+    let fd_dir = format!("/proc/{}/fd", child.id());
+    let start = Instant::now();
+    loop {
+        // The child may exit or close fds between listing and readlink.
+        let open = fs::read_dir(&fd_dir).into_iter().flatten().any(|entry| {
+            entry
+                .ok()
+                .and_then(|e| fs::read_link(e.path()).ok())
+                .is_some_and(|link| link == target)
+        });
+        if open {
+            return;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!(
+                "process exited ({status}) before opening {}",
+                path.display()
+            );
+        }
+        assert!(
+            start.elapsed() < limit,
+            "process did not open {} within {limit:?}",
+            path.display()
+        );
+        sleep(Duration::from_millis(1));
+    }
 }
