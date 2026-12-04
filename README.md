@@ -12,7 +12,7 @@ process that can write there is trusted.
 ## Supported build
 
 The flake's `packages.default` at a given commit, built from its `flake.lock`:
-Rust 1.100.0 from rust-overlay, on nixos-26.05. `nix flake check` builds and
+Rust 1.100.0 from rust-overlay, on nixos-26.11. `nix flake check` builds and
 tests exactly that derivation, plus fmt, clippy and mutation testing.
 
 ```nix
